@@ -3021,6 +3021,16 @@ class AnkerSolixApi(AnkerSolixBaseApi):
         elif modeType == 5:
             if not isinstance(useTime, list) or not useTime:
                 return False
+            # Validate each slot has required fields with correct types
+            for slot in useTime:
+                if not isinstance(slot, dict):
+                    return False
+                if not isinstance(slot.get("start_time"), str):
+                    return False
+                if not isinstance(slot.get("end_time"), str):
+                    return False
+                if not isinstance(slot.get("type"), int) or slot["type"] not in (1, 2, 3):
+                    return False
         # Prepare payload
         data = {
             "identifier_id": deviceSn,
