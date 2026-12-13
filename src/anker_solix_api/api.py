@@ -12,6 +12,7 @@ from aiohttp import ClientSession
 
 from .apibase import AnkerSolixBaseApi
 from .apitypes import (
+    API_CHARGING_ENDPOINTS,
     API_ENDPOINTS,
     API_FILEPREFIXES,
     PowerdockStatus,
@@ -707,6 +708,9 @@ class AnkerSolixApi(AnkerSolixBaseApi):
                             device[key].update(dict(value))
                         else:
                             device[key] = dict(value)
+                    elif key == "ems_mode" and isinstance(value, dict):
+                        # EMS mode config for standalone PPS (TOU schedule, mode, battery reserve)
+                        device[key] = dict(value)
                     elif key == "solar_info" and isinstance(value, dict):
                         # remove unnecessary keys from solar_info
                         keylist = value.keys()
@@ -2970,3 +2974,162 @@ class AnkerSolixApi(AnkerSolixBaseApi):
         return await self.get_device_pv_total_statistics(
             deviceSn=deviceSn, fromFile=toFile
         )
+
+    async def get_ems_mode(self, deviceSn: str, fromFile: bool = False) -> dict:
+        """Get the EMS (Energy Management System) mode configuration for a standalone PPS device.
+
+        Example data:
+        {"mode_type": 5, "sub_mode": {"battery_reserve": 0}, "use_time": [
+            {"sea": {"start_month": 11, "end_month": 3},
+             "weekday": [{"start_time": 0, "end_time": 5, "type": 3},
+                         {"start_time": 5, "end_time": 10, "type": 1}],
+             "weekend": [{"start_time": 0, "end_time": 24, "type": 3}],
+             "weekday_price": [{"price": "0.09312", "type": 3, "sell_price": ""}],
+             "weekend_price": [{"price": "0.09312", "type": 3, "sell_price": ""}],
+             "unit": "$", "is_same": False}]}
+        }
+        """
+        data = {"identifier_id": deviceSn, "scenario_type": 1}
+        if fromFile:
+            resp = await self.apisession.loadFromFile(
+                Path(self.testDir())
+                / f"{API_FILEPREFIXES['get_ems_mode']}_{deviceSn}.json"
+            )
+        else:
+            resp = await self.apisession.request(
+                "post", API_ENDPOINTS["get_ems_mode"], json=data
+            )
+        # update devices dict with the EMS mode config and return it
+        if data := resp.get("data") or {}:
+            self._update_dev({"device_sn": deviceSn, "ems_mode": data})
+        return data
+
+    async def set_ems_mode(
+        self,
+        deviceSn: str,
+        modeType: int,
+        subMode: dict,
+        useTime: list | None = None,
+        customRatePlanInfo: dict | None = None,
+        toFile: bool = False,
+    ) -> bool | dict:
+        """Set the EMS (Energy Management System) mode configuration for a standalone PPS device.
+
+        Mode types: 3=Custom rate plan, 5=Regular TOU schedule, 12=Standard
+        SubMode must contain battery_reserve (int, 0-100).
+        For mode 3 (custom), customRatePlanInfo with custom_data_list is required.
+        For mode 5 (TOU), useTime must be the seasonal schema the device enforces
+        (see docs/API_DISCOVERY_FINDINGS.md): a list of season blocks, each with a
+        month range ("sea") and per-day tariff slots ("weekday"/"weekend"). The flat
+        {start_time, end_time, type} list is accepted by the cloud but ignored for
+        enforcement, so it is rejected here.
+
+        Example input for mode 5:
+        {"identifier_id": "SN", "scenario_type": 1, "mode_type": 5,
+         "sub_mode": {"battery_reserve": 0},
+         "use_time": [{"sea": {"start_month": 11, "end_month": 3},
+                       "weekday": [{"start_time": 0, "end_time": 5, "type": 3},
+                                   {"start_time": 5, "end_time": 10, "type": 1}],
+                       "weekend": [{"start_time": 0, "end_time": 24, "type": 3}],
+                       "weekday_price": [{"price": "0.09312", "type": 3, "sell_price": ""}],
+                       "weekend_price": [{"price": "0.09312", "type": 3, "sell_price": ""}],
+                       "unit": "$", "is_same": False}]}
+        """
+        # Validate parameters
+        if not isinstance(modeType, int) or modeType not in [3, 5, 12]:
+            return False
+        if not isinstance(subMode, dict):
+            return False
+        # Clamp battery_reserve to valid range
+        if not isinstance(subMode.get("battery_reserve"), int):
+            return False
+        subMode = subMode.copy()
+        subMode["battery_reserve"] = max(0, min(100, subMode["battery_reserve"]))
+        # Validate mode-specific requirements
+        if modeType == 3:
+            if not isinstance(customRatePlanInfo, dict) or not (
+                customRatePlanInfo.get("custom_data_list")
+            ):
+                return False
+        elif modeType == 5:
+            # use_time must be the seasonal schema the device enforces (see
+            # docs/API_DISCOVERY_FINDINGS.md): a list of season blocks, each with a
+            # month range ("sea") and per-day tariff slots ("weekday"/"weekend").
+            # Rejects the flat slot list (no "sea") and empty schedules, both of
+            # which the cloud accepts but that fail to enforce or wipe the plan.
+            if not isinstance(useTime, list) or not useTime:
+                return False
+            for season in useTime:
+                if not isinstance(season, dict):
+                    return False
+                sea = season.get("sea")
+                if not isinstance(sea, dict) or not all(
+                    isinstance(sea.get(k), int) for k in ("start_month", "end_month")
+                ):
+                    return False
+                schedules = [
+                    schedule
+                    for schedule in (season.get("weekday"), season.get("weekend"))
+                    if isinstance(schedule, list)
+                ]
+                if not any(schedules):
+                    return False
+                for slots in schedules:
+                    for slot in slots:
+                        if not isinstance(slot, dict):
+                            return False
+                        if not isinstance(slot.get("start_time"), int) or not isinstance(
+                            slot.get("end_time"), int
+                        ):
+                            return False
+                        if (
+                            not isinstance(slot.get("type"), int)
+                            or slot["type"] not in (1, 2, 3, 4)
+                        ):
+                            return False
+        # Prepare payload
+        data = {
+            "identifier_id": deviceSn,
+            "scenario_type": 1,
+            "mode_type": modeType,
+            "sub_mode": subMode,
+        }
+        if modeType == 3 and customRatePlanInfo:
+            data["custom_rate_plan_info"] = customRatePlanInfo
+        elif modeType == 5 and useTime:
+            data["use_time"] = useTime
+        if toFile:
+            # Write updated response to file for testing purposes
+            if not await self.apisession.saveToFile(
+                Path(self.testDir())
+                / f"{API_FILEPREFIXES['set_ems_mode']}_modified_{deviceSn}.json",
+                data={"code": 0, "msg": "success!", "data": data},
+            ):
+                return False
+        else:
+            # Make the Api call and check for return code
+            code = (
+                await self.apisession.request(
+                    "post", API_ENDPOINTS["set_ems_mode"], json=data
+                )
+            ).get("code")
+            if not isinstance(code, int) or int(code) != 0:
+                return False
+        # Return refreshed data
+        return await self.get_ems_mode(deviceSn=deviceSn, fromFile=toFile)
+
+    async def enable_storm_guard(self, deviceSn: str) -> bool:
+        """Enable storm guard (auto disaster protection) for a standalone device.
+
+        Note: This is write-only; there is no GET readback for storm guard status.
+        Returns True if the request succeeded, False otherwise.
+        """
+        data = {"identifier_id": deviceSn, "type": 1}
+        code = (
+            await self.apisession.request(
+                "post",
+                API_CHARGING_ENDPOINTS["set_site_device_disaster"],
+                json=data,
+            )
+        ).get("code")
+        return isinstance(code, int) and code == 0

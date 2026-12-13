@@ -14,7 +14,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from .apitypes import SolixPpsPresetLoadType, SolixPpsUsageMode
-from .helpers import next_occurrence
+from .helpers import convert_pps_output_schedule, next_occurrence
 from .mqtt_device import SolixMqttDevice
 from .mqttcmdmap import SolixMqttCommands
 
@@ -985,4 +985,276 @@ class SolixMqttDevicePps(SolixMqttDevice):
                 self.pn,
                 name or theme_id or "active",
             )
+        return resp or None
+
+    async def set_max_soc(
+        self,
+        max_soc: int | None = None,
+        toFile: bool = False,
+    ) -> dict | None:
+        """Set the maximum charge SOC limit via MQTT.
+
+        Args:
+            max_soc: Maximum charge SOC in percent (80, 85, 90, 95, 100)
+            toFile: If True, save mock response (for testing compatibility)
+
+        Returns:
+            dict: Mocked state if successful, None otherwise
+
+        Example:
+            await mydevice.set_max_soc(max_soc=90)
+
+        """
+        # response and commands
+        resp = {}
+        cmd1 = SolixMqttCommands.soc_limits
+        # min_soc field is preserved from the current device state by run_command
+        if max_soc is not None:
+            if (
+                result := await self.run_command(
+                    cmd=cmd1,
+                    parm_map={"set_max_soc": max_soc},
+                    toFile=toFile,
+                )
+            ) is None:
+                return None
+            resp.update(result)
+        return resp or None
+
+    async def set_min_soc(
+        self,
+        min_soc: int | None = None,
+        toFile: bool = False,
+    ) -> dict | None:
+        """Set the minimum discharge SOC (power cutoff) via MQTT.
+
+        Args:
+            min_soc: Minimum discharge SOC in percent (1, 5, 10, 15, 20)
+            toFile: If True, save mock response (for testing compatibility)
+
+        Returns:
+            dict: Mocked state if successful, None otherwise
+
+        Example:
+            await mydevice.set_min_soc(min_soc=10)
+
+        """
+        # response and commands
+        resp = {}
+        cmd1 = SolixMqttCommands.soc_limits
+        # max_soc field is preserved from the current device state by run_command
+        if min_soc is not None:
+            if (
+                result := await self.run_command(
+                    cmd=cmd1,
+                    parm_map={"set_min_soc": min_soc},
+                    toFile=toFile,
+                )
+            ) is None:
+                return None
+            resp.update(result)
+        return resp or None
+
+    async def set_backup_soc(
+        self,
+        backup_soc: int | None = None,
+        enabled: bool | None = None,
+        toFile: bool = False,
+    ) -> dict | None:
+        """Set the backup reserve SOC level and/or its enable switch via MQTT.
+
+        The App always writes the reserve level and the enable switch together; any
+        field left as None is preserved from the current device state.
+
+        Args:
+            backup_soc: Backup reserve level in percent (1-100, device default 20)
+            enabled: True to enable the backup reserve, False to disable
+            toFile: If True, save mock response (for testing compatibility)
+
+        Returns:
+            dict: Mocked state if successful, None otherwise
+
+        Example:
+            await mydevice.set_backup_soc(backup_soc=30, enabled=True)
+
+        """
+        # response and commands
+        resp = {}
+        cmd1 = SolixMqttCommands.backup_soc
+        parm_map = {}
+        if backup_soc is not None:
+            parm_map["set_backup_soc"] = backup_soc
+        if enabled is not None:
+            parm_map["set_backup_soc_switch"] = int(enabled)
+        # Send command if any parameters to update
+        if parm_map:
+            if (
+                result := await self.run_command(
+                    cmd=cmd1,
+                    parm_map=parm_map,
+                    toFile=toFile,
+                )
+            ) is None:
+                return None
+            resp.update(result)
+        return resp or None
+
+    async def set_outage_alert(
+        self,
+        enabled: bool,
+        toFile: bool = False,
+    ) -> dict | None:
+        """Set the grid outage alert switch.
+
+        Args:
+            enabled: True to enable outage alerts, False to disable
+            toFile: If True, save mock response (for testing compatibility)
+
+        Returns:
+            dict: Mocked state if successful, None otherwise
+
+        Example:
+            await mydevice.set_outage_alert(enabled=True)
+
+        """
+        # response and commands
+        resp = {}
+        cmd1 = SolixMqttCommands.outage_alert_switch
+        # Validate and run command
+        if enabled is not None:
+            if (
+                result := await self.run_command(
+                    cmd=cmd1,
+                    value=enabled,
+                    toFile=toFile,
+                )
+            ) is None:
+                return None
+            resp.update(result)
+        return resp or None
+
+    async def set_silent_mode(
+        self,
+        enabled: bool | None = None,
+        weekdays: list | None = None,
+        start_minutes: int | None = None,
+        end_minutes: int | None = None,
+        toFile: bool = False,
+    ) -> dict | None:
+        """Set the silent (do-not-disturb) schedule via MQTT.
+
+        Any field left as None is preserved from the current device state.
+
+        Args:
+            enabled: True to enable silent mode, False to disable
+            weekdays: Active weekdays list, e.g. ["mon", "tue"] or ["all"]
+            start_minutes: Window start as minutes of day (0-1339)
+            end_minutes: Window end as minutes of day (0-1440)
+            toFile: If True, save mock response (for testing compatibility)
+
+        Returns:
+            dict: Mocked state if successful, None otherwise
+
+        Example:
+            await mydevice.set_silent_mode(
+                enabled=True, weekdays=["all"], start_minutes=1320, end_minutes=480
+            )
+
+        """
+        # response and commands
+        resp = {}
+        cmd1 = SolixMqttCommands.silent_schedule
+        parm_map = {}
+        if enabled is not None:
+            parm_map["set_silent_mode_switch"] = int(enabled)
+        if weekdays is not None:
+            parm_map["set_silent_mode_weekdays"] = weekdays
+        if start_minutes is not None:
+            parm_map["set_silent_mode_start_minutes"] = start_minutes
+        if end_minutes is not None:
+            parm_map["set_silent_mode_end_minutes"] = end_minutes
+        # Send command if any parameters to update
+        if parm_map:
+            if (
+                result := await self.run_command(
+                    cmd=cmd1,
+                    parm_map=parm_map,
+                    toFile=toFile,
+                )
+            ) is None:
+                return None
+            resp.update(result)
+        return resp or None
+
+    async def set_output_schedule(
+        self,
+        schedule: dict | None = None,
+        toFile: bool = False,
+    ) -> dict | None:
+        """Set the AC output on/off schedule via MQTT.
+
+        Replaces the device's full output schedule (max 5 slots). Each slot is a dict
+        with keys active (bool, False keeps the slot defined but disabled), weekdays
+        (list, e.g. ["mon", "tue"], empty means every day), switch (1=On, 0=Off) and
+        time ("HH:MM"). Pass {"slots": []} to clear the schedule.
+
+        Args:
+            schedule: schedule dictionary (see above); None is a no-op
+            toFile: If True, save mock response (for testing compatibility)
+
+        Returns:
+            dict: Mocked state if successful, None otherwise
+
+        Example:
+            await mydevice.set_output_schedule(
+                schedule={"slots": [
+                    {"active": True, "weekdays": ["all"], "switch": 1, "time": "07:30"}
+                ]}
+            )
+
+        """
+        # response and commands
+        resp = {}
+        if schedule is None:
+            return None
+        # validate structure: dict with a "slots" list (<=5), each slot fully specified
+        slots = schedule.get("slots") if isinstance(schedule, dict) else None
+        if (
+            not isinstance(slots, list)
+            or len(slots) > 5
+            or not all(
+                isinstance(s, dict)
+                and isinstance(s.get("active"), bool)
+                and isinstance(s.get("weekdays"), list)
+                and s.get("switch") in (0, 1)
+                and isinstance(s.get("time"), str)
+                and ":" in s["time"]
+                for s in slots
+            )
+        ):
+            self._logger.error(
+                "MQTT device %s (%s) set_output_schedule - invalid schedule: %s",
+                self.sn,
+                self.pn,
+                schedule,
+            )
+            return None
+        # final check the command converter can encode it
+        if convert_pps_output_schedule(schedule) is None:
+            self._logger.error(
+                "MQTT device %s (%s) set_output_schedule - schedule not encodable: %s",
+                self.sn,
+                self.pn,
+                schedule,
+            )
+            return None
+        if (
+            result := await self.run_command(
+                cmd=SolixMqttCommands.pps_output_schedule,
+                value=schedule,
+                toFile=toFile,
+            )
+        ) is None:
+            return None
+        resp.update(result)
         return resp or None

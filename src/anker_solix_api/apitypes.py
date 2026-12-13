@@ -175,6 +175,9 @@ API_ENDPOINTS: Final[dict] = {
     "get_tamper_records": "power_service/v1/device/get_tamper_records",  # needs owner, not sure what it does, {"device_sn": deviceSn, "page_num": 1, "page_size": 10}
     # Power endpoints */v2/device/*
     "get_device_energy": "power_service/v2/device/energy_analysis",  # works on newer PPS {"device_sn": deviceSn,"type": "week","start_time": "2026-09-21","end_time": "2026-09-27"}
+    # Power endpoints */v2/ems/*
+    "get_ems_mode": "power_service/v2/ems/get_ems_mode",  # Get EMS mode configuration for standalone PPS device
+    "set_ems_mode": "power_service/v2/ems/set_ems_mode",  # Set EMS mode configuration for standalone PPS device
     # DEPRECATED: Power endpoints */v1/dynamic_price/*
     "get_dynamic_price_sites": "power_service/v1/dynamic_price/check_available",  # Get available site id_s for dynamic prices of account, works as member but list empty
     "get_dynamic_price_providers": "power_service/v1/dynamic_price/support_option",  # Get available provider list for device_pn and login country, works as member, {"device_pn": "A5102"}
@@ -594,6 +597,8 @@ API_FILEPREFIXES: Final[dict] = {
     "solar_info": "solar_info",
     "compatible_process": "compatible_process",
     "get_cutoff": "power_cutoff",
+    "get_ems_mode": "ems_mode",
+    "set_ems_mode": "ems_mode",
     "get_device_fittings": "device_fittings",
     "get_device_load": "device_load",
     "get_ota_batch": "ota_batch",
