@@ -137,17 +137,19 @@ For Custom Schedule (mode 3), also include:
 
 | Value | Name | Transport | Description |
 |-------|------|-----------|-------------|
-| 3 | Custom Schedule | REST ✅ | Per-day/per-hour charging windows with power limits |
-| 4 | Fast Charge TOU | REST ✅ (accepted) | Fast-charge TOU: same seasonal `use_time` as mode 5, different `mode_type`. Server accepts mode 4 via REST; the start/end window is pushed separately over MQTT `005e` (`a2=04`) — device enforcement of that window via REST alone is unverified |
-| 5 | Regular TOU | REST ✅ | Seasonal + weekday/weekend tariff schedule |
-| 12 | Standard | REST ✅ | No schedule enforcement; inherits underlying TOU data |
+| 3 | Custom Schedule | REST ✅ | Per-day/per-hour charging windows with power limits. **Owns the `custom_rate_plan_info` store** — a write without it clears the custom plan (see Destructive Combinations) |
+| 4 | Fast Charge TOU | REST ✅ (accepted) | Fast-charge TOU: same seasonal `use_time` as mode 5, different `mode_type`. Server accepts mode 4 via REST but **normalizes it on read-back to `mode_type: 5`** with both plan stores intact (verified live 2026-12-14); the start/end window is pushed separately over MQTT `005e` (`a2=04`) — device enforcement of that window via REST alone is unverified |
+| 5 | Regular TOU | REST ✅ | Seasonal + weekday/weekend tariff schedule. **Owns the `use_time` store** — a write without it (or with `[]`) wipes the schedule |
+| 12 | Standard | REST ✅ | No schedule enforcement; inherits underlying TOU data. **Has no plan store of its own** — any mode-12 write preserves both stores, so toggle-only to Standard is always safe bare |
+
+Each main mode owns at most one plan store (mode 3 → `custom_rate_plan_info`, mode 5 → `use_time`, mode 12 → none); the firmware itself only distinguishes TOU vs non-TOU, so cloud modes 3/12 both surface as device `usage_mode? 5` (see the usage-mode mapping note below).
 
 ### Mode Relationships
 
 - **Main modes are mutually exclusive**: Setting one replaces the other via `mode_type`
 - **Storm guard is an independent overlay**: it has no `mode_type` and coexists with any main mode
 - **Fast charging is a main TOU mode (`mode_type: 4`)**, not an overlay: enabling it sets `mode_type: 4` / device `usage_mode? 4` (sibling of Regular TOU mode 5), replacing the active TOU mode rather than layering on top
-- **Underlying schedule persists**: Switching between modes 3/5/12 does not delete `use_time` or `custom_rate_plan_info` unless explicitly overwritten
+- **Plan stores are scoped per mode; omitting a plan field clears that mode's store** (verified live 2026-12-14, fw 1.0.3.9, full write matrix — see Destructive Combinations): a mode-5 write without `use_time` wipes the schedule; a mode-3 write without `custom_rate_plan_info` wipes the custom plan; a mode-12 write preserves both stores regardless. Toggles to modes 3/5 must therefore always carry their plan (copied from the cached `get_ems_mode` schedule object when unchanged); only a toggle to mode 12 is safe bare. App-driven toggles always re-send the full plan, so they never hit the destructive path.
 - **`schedule_mode.last_select_mode`**: Tracks the previously selected mode; useful for "return to previous" logic
 
 ### Custom Schedule Structure (Mode 3)
@@ -360,12 +362,16 @@ These succeed with `code: 0` even when semantically invalid:
 
 ### Destructive Combinations
 
-The server does NOT protect against destructive writes:
-- Writing `mode_type: 3` without `custom_rate_plan_info` wipes existing `use_time`
-- Writing `mode_type: 5` with empty `use_time` clears the schedule
-- Writing arbitrary `mode_type` values may silently corrupt device configuration
+The server does NOT protect against destructive writes. Full write matrix tested live 2026-12-14 (fw 1.0.3.9) against two baselines — (a) mode 5 with a 2-season `use_time` + empty `custom_rate_plan_info` placeholder, (b) mode 3 with a populated `custom_data_list` entry + the same 2-season `use_time` — each write followed by a full restore verified byte-identical. The rule that emerged: **each plan field is scoped to its mode, and omitting it clears that mode's plan store**:
 
-**Critical implication:** Client-side validation is mandatory. Never expose raw enum values to callers without whitelisting.
+- **`mode_type: 5` with `use_time` omitted or empty (`[]`) WIPES the schedule**; `custom_rate_plan_info` survives it.
+- **`mode_type: 3` without `custom_rate_plan_info` (bare, or with any `use_time`) WIPES the custom plan** (`custom_data_list` → empty); `use_time` survives it. With an empty placeholder baseline this looks like a no-op, which is why an earlier run misread it as "preserves" — with a populated plan the wipe is unmistakable.
+- **`mode_type: 12` with any payload (bare, `use_time`, empty `use_time`, `custom_rate_plan_info`) preserves both plan stores** — mode 12 has no plan store of its own, so toggle-only to Standard is always safe.
+- Writing a plan field explicitly always preserves the *other* store (e.g. mode 5 + `use_time` keeps the custom plan; mode 3 + `custom_rate_plan_info` keeps `use_time`).
+- `custom_rate_plan_info` with `custom_data_list: null` is rejected with 400 `field "custom_data_list" mustn't be nil` regardless of mode — a null-list placeholder cannot be written back.
+- `mode_type: 4` is accepted (code 0) but reads back as `mode_type: 5` with both stores intact — the server normalizes it on read-back.
+
+**Critical implication:** Client-side validation is mandatory. Never expose raw enum values to callers without whitelisting. A toggle-only setter is safe for mode 12 bare; toggles to mode 3 must always carry the custom plan and toggles to mode 5 must always carry the schedule (copied from the cached `get_ems_mode` schedule object when unchanged).
 
 ### Error Response Patterns
 
@@ -466,7 +472,7 @@ class SolixEmsAPI:
         })
     
     async def set_standard_mode(self, battery_reserve: int = 0):
-        """Set Standard mode (mode 12). Preserves underlying schedule."""
+        """Set Standard mode (mode 12). Bare write preserves the schedule (verified live 2026-12-14)."""
         return await self._request('power_service/v2/ems/set_ems_mode', {
             'identifier_id': self.sn, 'scenario_type': 1,
             'mode_type': 12, 'sub_mode': {'battery_reserve': self._clamp(battery_reserve)}

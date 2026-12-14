@@ -135,6 +135,11 @@ device. The "Evidence" line in each record is the actual observed telemetry read
   `get_ems_mode().mode_type`.
 - Baseline `mode_type=5`, 2 seasons → set 12 → **Evidence: `mode_type = 12`** → restore
   `set_ems_mode(modeType=5, useTime=<baseline>)` → **Evidence: `mode_type = 5`, 2 seasons**.
+- Re-verified 2026-12-14 with explicit plan-survival check: bare mode-12 write
+  (`mode_type` + `sub_mode` only, no `use_time`/`custom_rate_plan_info`) → read-back
+  **`use_time` = 2 seasons, `custom_rate_plan_info` present** → restore byte-identical
+  to baseline. Bare mode-12 toggle preserves both plan stores (see
+  API_DISCOVERY_FINDINGS.md, Mode Relationships / Destructive Combinations).
 
 ### 19. Device location — PASS
 - Read `get_device_location()`.
