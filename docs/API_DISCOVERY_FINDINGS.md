@@ -1,9 +1,9 @@
 # Anker SOLIX S5000 (AS510) API Discovery Findings
 
-**Date:** 2026-12-12  
-**Device:** AS510 (S5000), FW v1.0.3.6  
-**Method:** Mitmproxy interception + library probing via authenticated session  
-**Branch:** `docs/api-discovery-findings`
+**Date:** 2026-12-14 (updated; originally 2026-12-12)  
+**Device:** AS510 (S5000), FW v1.0.3.9 (originally v1.0.3.6)  
+**Method:** Mitmproxy interception + library probing via authenticated session + live write matrix  
+**Branch:** `feature/as510-mqtt`
 
 ---
 
@@ -370,11 +370,12 @@ The server does NOT protect against destructive writes. **Definitive write matri
 - **`mode_type: 12` preserves both plan stores with every payload** (all 126 combinations): bare, any `use_time` (including `[]`/`null`), any `custom_rate_plan_info`, with or without `sub_mode`. Toggle-only to Standard is always safe.
 - Writing a plan field explicitly always preserves the *other* store (mode 5 + `use_time` keeps the custom plan; mode 3 + `custom_rate_plan_info` keeps `use_time`).
 - **`use_time` can only be SET by a `mode_type: 5` write.** Mode-3 writes ignore it entirely (accepted code 0 with a seasonal schema but the store is neither set nor wiped); restoring a wiped schedule requires a mode-5 write.
+- The flat/invalid-schema 400 rejections were verified on modes 3, 5, and 12 — schema validation applies regardless of `mode_type` (only `use_time: []`/`null` on modes 3/12 is accepted-and-ignored).
 - `custom_rate_plan_info` with `custom_data_list: null` → 400 `field "custom_data_list" mustn't be nil` (all modes); `custom_rate_plan_info: null` (JSON null) → accepted code 0, behaves like omitted (mode-3 write then clears the custom plan); `{is_smart_plug: 0}` without the `custom_data_list` key → 400 type mismatch; **`custom_data_list: []` is accepted** and clears the custom plan — the only way to write an "empty" custom plan.
 - **`mode_type: 4` is a complete no-op** in every payload combination (bare, `use_time` seasonal/`[]`/`null`/flat, with/without custom plan): read-back shows the current mode unchanged and both stores untouched.
 - **All other `mode_type` integers (−1, 1, 2, 6, 7, 8, 9, 11, 13, 99) are accepted (code 0) and are complete no-ops** — they change nothing, even with `use_time: []`. Only 0 and 10 are rejected (code 10000). Non-integer `mode_type` (string/float/bool) → 400 type errors; missing `mode_type` → 400 `field "mode_type" is not set`.
 - `sub_mode`: omitted entirely → accepted, preserves everything; `{}` (empty dict) → 400; `battery_reserve` as string → 400 type mismatch; **`-10` and `150` accepted (code 0, no range validation)** with stores intact; unknown keys rejected (`field "sub_mode..."`) unless `battery_reserve` is also present (extra keys accepted). **`battery_reserve` values did not persist via this path in any mode (read-back stayed at baseline)** — treat `sub_mode.battery_reserve` as unverified for nonzero values.
-- `scenario_type`: 0 and 2 → 400 code 10000; string `"1"` → 400 type mismatch; missing → 400. `identifier_id` missing → 400; **a wrong `identifier_id` is accepted (code 0) silently** (no effect on this device — the endpoint does not verify ownership of the SN).
+- `scenario_type`: 0 and 2 → rejected with body code 10000 (HTTP 200, same pattern as `mode_type` 0/10); string `"1"` → 400 type mismatch; missing → 400. `identifier_id` missing → 400; **a wrong `identifier_id` is accepted (code 0) silently** (no effect on this device — the endpoint does not verify ownership of the SN).
 
 **Transient anomaly worth knowing:** during one rapid-fire run (~60 writes in 40 s, immediately after two code-10000 rejections), the server returned code 0 for every write but applied none for ~40 s; a single write minutes later applied normally. Did not recur across 438 subsequent tests. HA integrations should always verify a write by read-back rather than trusting the code-0 response.
 
