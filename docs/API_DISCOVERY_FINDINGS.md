@@ -137,10 +137,10 @@ For Custom Schedule (mode 3), also include:
 
 | Value | Name | Transport | Description |
 |-------|------|-----------|-------------|
-| 3 | Custom Schedule | REST ✅ | Per-day/per-hour charging windows with power limits. **Owns the `custom_rate_plan_info` store** — a write without it clears the custom plan (see Destructive Combinations) |
-| 4 | Fast Charge TOU | REST ✅ (accepted) | Fast-charge TOU: same seasonal `use_time` as mode 5, different `mode_type`. Server accepts mode 4 via REST but **normalizes it on read-back to `mode_type: 5`** with both plan stores intact (verified live 2026-12-14); the start/end window is pushed separately over MQTT `005e` (`a2=04`) — device enforcement of that window via REST alone is unverified |
-| 5 | Regular TOU | REST ✅ | Seasonal + weekday/weekend tariff schedule. **Owns the `use_time` store** — a write without it (or with `[]`) wipes the schedule |
-| 12 | Standard | REST ✅ | No schedule enforcement; inherits underlying TOU data. **Has no plan store of its own** — any mode-12 write preserves both stores, so toggle-only to Standard is always safe bare |
+| 3 | Custom Schedule | REST ✅ | Per-day/per-hour charging windows with power limits. **Owns the `custom_rate_plan_info` store** — a write without it (or with `custom_data_list: []`, stored as a null list) clears the custom plan. **Ignores `use_time` entirely**: a mode-3 write can neither set nor wipe the schedule, it only preserves whatever is stored (verified live 2026-12-14) |
+| 4 | Fast Charge TOU | REST ✅ (accepted) | Fast-charge TOU. Server accepts mode 4 via REST but the **write is a complete no-op**: read-back shows the current mode unchanged and both plan stores untouched, even with `use_time: []` (verified live 2026-12-14). The actual window is pushed separately over MQTT `005e` (`a2=04`) — device enforcement of that window via REST alone is unverified |
+| 5 | Regular TOU | REST ✅ | Seasonal + weekday/weekend tariff schedule. **Owns the `use_time` store** — the only write that can set it; a write without `use_time` (or with `[]`, or explicit `null`) wipes the schedule |
+| 12 | Standard | REST ✅ | No schedule enforcement; inherits underlying TOU data. **Has no plan store of its own** — any mode-12 write (with or without `sub_mode`) preserves both stores, so toggle-only to Standard is always safe bare |
 
 Each main mode owns at most one plan store (mode 3 → `custom_rate_plan_info`, mode 5 → `use_time`, mode 12 → none); the firmware itself only distinguishes TOU vs non-TOU, so cloud modes 3/12 both surface as device `usage_mode? 5` (see the usage-mode mapping note below).
 
@@ -354,24 +354,31 @@ These produce immediate HTTP 400 with descriptive messages:
 
 ### Permissive Validation (Accepted Silently)
 
-These succeed with `code: 0` even when semantically invalid:
-- Arbitrary `mode_type` values (except 0 and 10 which get code 10000)
-- Out-of-range `battery_reserve` (-10, 150)
-- Empty arrays for structurally required fields (`use_time: []`)
-- Omitted nested objects (`sub_mode`, `custom_rate_plan_info`)
+These succeed with `code: 0` even when semantically invalid (all confirmed in the 438-test matrix below):
+- Arbitrary `mode_type` integers (except 0 and 10 which get code 10000) — all are complete no-ops
+- Out-of-range `battery_reserve` (-10, 150) — accepted but the value does not persist on read-back
+- Empty arrays for structurally required fields (`use_time: []` on mode 5 wipes the schedule; on modes 3/12 it is ignored)
+- Omitted nested objects (`sub_mode`, `custom_rate_plan_info`) — omission of a plan field clears that mode's store (see Destructive Combinations)
+- A wrong `identifier_id` (unowned SN) — accepted code 0 with no effect
 
 ### Destructive Combinations
 
-The server does NOT protect against destructive writes. Full write matrix tested live 2026-12-14 (fw 1.0.3.9) against two baselines — (a) mode 5 with a 2-season `use_time` + empty `custom_rate_plan_info` placeholder, (b) mode 3 with a populated `custom_data_list` entry + the same 2-season `use_time` — each write followed by a full restore verified byte-identical. The rule that emerged: **each plan field is scoped to its mode, and omitting it clears that mode's plan store**:
+The server does NOT protect against destructive writes. **Definitive write matrix — 438 live tests on 2026-12-14 (fw 1.0.3.9)** against a mode-3 baseline with a 2-season `use_time` + populated `custom_data_list`, every write followed by read-back (immediate + 2 s) and a two-step restore verified byte-identical. The rule that emerged: **each plan field is scoped to its mode, and omitting it clears that mode's plan store**:
 
-- **`mode_type: 5` with `use_time` omitted or empty (`[]`) WIPES the schedule**; `custom_rate_plan_info` survives it.
-- **`mode_type: 3` without `custom_rate_plan_info` (bare, or with any `use_time`) WIPES the custom plan** (`custom_data_list` → empty); `use_time` survives it. With an empty placeholder baseline this looks like a no-op, which is why an earlier run misread it as "preserves" — with a populated plan the wipe is unmistakable.
-- **`mode_type: 12` with any payload (bare, `use_time`, empty `use_time`, `custom_rate_plan_info`) preserves both plan stores** — mode 12 has no plan store of its own, so toggle-only to Standard is always safe.
-- Writing a plan field explicitly always preserves the *other* store (e.g. mode 5 + `use_time` keeps the custom plan; mode 3 + `custom_rate_plan_info` keeps `use_time`).
-- `custom_rate_plan_info` with `custom_data_list: null` is rejected with 400 `field "custom_data_list" mustn't be nil` regardless of mode — a null-list placeholder cannot be written back.
-- `mode_type: 4` is accepted (code 0) but reads back as `mode_type: 5` with both stores intact — the server normalizes it on read-back.
+- **`mode_type: 5` with `use_time` omitted, `[]`, or explicit `null` WIPES the schedule** (all 18 sub_mode × custom_rate_plan_info combinations confirmed it); `custom_rate_plan_info` survives it. `use_time` with the seasonal schema sets the store; flat or structurally invalid schemas are rejected with 400 (field-level validation, no state change).
+- **`mode_type: 3` without `custom_rate_plan_info` (bare, or with any `use_time` value) WIPES the custom plan** (stored as a null list); `use_time` survives it. All 36 combinations confirmed. With an empty-placeholder baseline this looks like a no-op — with a populated plan the wipe is unmistakable.
+- **`mode_type: 12` preserves both plan stores with every payload** (all 126 combinations): bare, any `use_time` (including `[]`/`null`), any `custom_rate_plan_info`, with or without `sub_mode`. Toggle-only to Standard is always safe.
+- Writing a plan field explicitly always preserves the *other* store (mode 5 + `use_time` keeps the custom plan; mode 3 + `custom_rate_plan_info` keeps `use_time`).
+- **`use_time` can only be SET by a `mode_type: 5` write.** Mode-3 writes ignore it entirely (accepted code 0 with a seasonal schema but the store is neither set nor wiped); restoring a wiped schedule requires a mode-5 write.
+- `custom_rate_plan_info` with `custom_data_list: null` → 400 `field "custom_data_list" mustn't be nil` (all modes); `custom_rate_plan_info: null` (JSON null) → accepted code 0, behaves like omitted (mode-3 write then clears the custom plan); `{is_smart_plug: 0}` without the `custom_data_list` key → 400 type mismatch; **`custom_data_list: []` is accepted** and clears the custom plan — the only way to write an "empty" custom plan.
+- **`mode_type: 4` is a complete no-op** in every payload combination (bare, `use_time` seasonal/`[]`/`null`/flat, with/without custom plan): read-back shows the current mode unchanged and both stores untouched.
+- **All other `mode_type` integers (−1, 1, 2, 6, 7, 8, 9, 11, 13, 99) are accepted (code 0) and are complete no-ops** — they change nothing, even with `use_time: []`. Only 0 and 10 are rejected (code 10000). Non-integer `mode_type` (string/float/bool) → 400 type errors; missing `mode_type` → 400 `field "mode_type" is not set`.
+- `sub_mode`: omitted entirely → accepted, preserves everything; `{}` (empty dict) → 400; `battery_reserve` as string → 400 type mismatch; **`-10` and `150` accepted (code 0, no range validation)** with stores intact; unknown keys rejected (`field "sub_mode..."`) unless `battery_reserve` is also present (extra keys accepted). **`battery_reserve` values did not persist via this path in any mode (read-back stayed at baseline)** — treat `sub_mode.battery_reserve` as unverified for nonzero values.
+- `scenario_type`: 0 and 2 → 400 code 10000; string `"1"` → 400 type mismatch; missing → 400. `identifier_id` missing → 400; **a wrong `identifier_id` is accepted (code 0) silently** (no effect on this device — the endpoint does not verify ownership of the SN).
 
-**Critical implication:** Client-side validation is mandatory. Never expose raw enum values to callers without whitelisting. A toggle-only setter is safe for mode 12 bare; toggles to mode 3 must always carry the custom plan and toggles to mode 5 must always carry the schedule (copied from the cached `get_ems_mode` schedule object when unchanged).
+**Transient anomaly worth knowing:** during one rapid-fire run (~60 writes in 40 s, immediately after two code-10000 rejections), the server returned code 0 for every write but applied none for ~40 s; a single write minutes later applied normally. Did not recur across 438 subsequent tests. HA integrations should always verify a write by read-back rather than trusting the code-0 response.
+
+**Critical implication:** Client-side validation is mandatory. Never expose raw enum values to callers without whitelisting. A toggle-only setter is safe for mode 12 bare (with or without `sub_mode`); toggles to mode 3 must always carry the custom plan and toggles to mode 5 must always carry the schedule (copied from the cached `get_ems_mode` schedule object when unchanged). Restoring a wiped schedule is only possible via a mode-5 write.
 
 ### Error Response Patterns
 
