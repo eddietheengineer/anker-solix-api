@@ -32,9 +32,9 @@ Transport capability per feature. Cells: **✅** confirmed this session (live re
 | Feature / entity | Read API | Write API | Read MQTT | Write MQTT | Notes |
 |---|---|---|---|---|---|
 | TOU schedule (mode 5, seasonal `use_time`) | ✅ `get_ems_mode` | ✅ `set_ems_mode` | ❌ not echoed (`tou_mode_schedule?`=`{}`) | ☁️ `005e` (cloud-relayed) | **Confirmed live:** app saves via `set_ems_mode` (REST) → cloud pushes `005e`. ECDH body, not readable from the proxy |
-| Fast-charge plan (mode 4) | ⚠️ mode only (window absent) | ⚠️ `set_ems_mode` mode 4 (device enforcement unverified) | ✔ `usage_mode?`=4 + `backup_*_timestamp?` | ☁️ `005e a2=04` window | Same REST/mode path as TOU; **library `set_ems_mode` whitelist `[3,5,12]` rejects mode 4** |
+| Manual backup / fast-charge overlay (mode 4) | ✔ overlay state: `usage_mode?`=4 + `backup_*_timestamp?`; EMS shows 4 while active | ❌ **no REST path** — `set_ems_mode` mode 4 is a silent no-op (code 0, nothing applied) | ✔ `usage_mode?`=4 + `backup_*_timestamp?` | ✅ `005e a2=04` window (app-direct) + disaster queries for enable | Per maintainer (2026-12-15): mode 4 is the manual-backup / Max-AC-charge **overlay**, activated via the `005e a2=04` window and the disaster queries, never via `set_ems_mode`; the previous mode is retained underneath for return-on-finish. Library whitelist `[3,5,12]` correctly excludes it |
 | Backup reserve (device `backup_soc`) | ❌ (app uses MQTT) | ❌ (app uses MQTT) | ✅ `backup_soc` / `backup_soc_switch` | ✅ **app-direct (confirmed)** | **Confirmed live:** toggle writes `backup_soc`/`backup_soc_switch` over app-direct MQTT (`ios-`); **no REST call**; device-held, **not** cloud-overwritten |
-| EMS `battery_reserve` (separate field) | ✅ `get_ems_mode.sub_mode` | ✅ `set_ems_mode.sub_mode` (no range check) | — (not in telemetry) | — | Distinct from device `backup_soc`; REST value read as `0` while `backup_soc`=27 |
+| EMS `battery_reserve` (separate field) | ⚠️ `get_ems_mode.sub_mode` (always reads back baseline) | ⚠️ `set_ems_mode.sub_mode` (accepted, **no-op on this device**) | — (device `backup_soc` unaffected) | — | **No-op on the standalone AS510 (verified live 2026-12-15):** writing `battery_reserve: 50` did not persist (EMS read-back stayed at baseline) and left device telemetry `backup_soc` unchanged (40 before/after). May be meaningful on site-bound/newer systems — untestable from a 0-site account |
 | Storm guard | ❌ (capability only) | ✔ enable only (`set_site_device_disaster` `type:1`) | ? not observed | ☁️ `005e a2=4` (mixed) | Not re-tested this session; no disable, no state readback |
 | Device location | ✅ `location/get` | ❌ | ✅ `country_code` (coarse) | ❌ | Full address is API-only |
 | Silent mode (window + charge cap) | ❌ | ❌ | ✅ `silent_mode_*`, `silent_charge_power` | ✔ app-direct MQTT | Library setter `set_silent_mode()` added (`silent_schedule`); consistent with confirmed app-direct pattern |
@@ -138,7 +138,7 @@ For Custom Schedule (mode 3), also include:
 | Value | Name | Transport | Description |
 |-------|------|-----------|-------------|
 | 3 | Custom Schedule | REST ✅ | Per-day/per-hour charging windows with power limits. **Owns the `custom_rate_plan_info` store** — a write without it (or with `custom_data_list: []`, stored as a null list) clears the custom plan. **Ignores `use_time` entirely**: a mode-3 write can neither set nor wipe the schedule, it only preserves whatever is stored (verified live 2026-12-14) |
-| 4 | Fast Charge TOU | REST ✅ (accepted) | Fast-charge TOU. Server accepts mode 4 via REST but the **write is a complete no-op**: read-back shows the current mode unchanged and both plan stores untouched, even with `use_time: []` (verified live 2026-12-14). The actual window is pushed separately over MQTT `005e` (`a2=04`) — device enforcement of that window via REST alone is unverified |
+| 4 | Manual Backup / Max AC Charge (overlay) | REST ❌ (silent no-op) | Per the maintainer (discussion #374, 2026-12-15): mode 4 is the **manual-backup overlay (Max AC charge)**, activated via the `005e a2=04` window and the disaster queries — never via `set_ems_mode`. While active the EMS shows 4 and the previous mode is retained underneath for return-on-finish; auto storm guard may surface as a different number (possibly also 4). Matches the matrix: every mode-4 write returns code 0 and changes nothing (read-back unchanged, stores untouched) |
 | 5 | Regular TOU | REST ✅ | Seasonal + weekday/weekend tariff schedule. **Owns the `use_time` store** — the only write that can set it; a write without `use_time` (or with `[]`, or explicit `null`) wipes the schedule |
 | 12 | Standard | REST ✅ | No schedule enforcement; inherits underlying TOU data. **Has no plan store of its own** — any mode-12 write (with or without `sub_mode`) preserves both stores, so toggle-only to Standard is always safe bare |
 
@@ -148,7 +148,7 @@ Each main mode owns at most one plan store (mode 3 → `custom_rate_plan_info`, 
 
 - **Main modes are mutually exclusive**: Setting one replaces the other via `mode_type`
 - **Storm guard is an independent overlay**: it has no `mode_type` and coexists with any main mode
-- **Fast charging is a main TOU mode (`mode_type: 4`)**, not an overlay: enabling it sets `mode_type: 4` / device `usage_mode? 4` (sibling of Regular TOU mode 5), replacing the active TOU mode rather than layering on top
+- **Mode 4 is an overlay, not a main mode**: the manual-backup / Max-AC-charge state (app UI: "fast charging plan") appears as `mode_type: 4` / device `usage_mode? 4` while active, but it is toggled separately (MQTT `005e a2=04` window + disaster queries) and the configured main mode and its plan stay stored underneath (`schedule_mode.last_select_mode` is the likely return-mode holder). `set_ems_mode` writes to 4 are accepted with code 0 and silently do nothing — integrations must treat 4 as read-only overlay state and route manual-backup services to the disaster queries
 - **Plan stores are scoped per mode; omitting a plan field clears that mode's store** (verified live 2026-12-14, fw 1.0.3.9, full write matrix — see Destructive Combinations): a mode-5 write without `use_time` wipes the schedule; a mode-3 write without `custom_rate_plan_info` wipes the custom plan; a mode-12 write preserves both stores regardless. Toggles to modes 3/5 must therefore always carry their plan (copied from the cached `get_ems_mode` schedule object when unchanged); only a toggle to mode 12 is safe bare. App-driven toggles always re-send the full plan, so they never hit the destructive path.
 - **`schedule_mode.last_select_mode`**: Tracks the previously selected mode; useful for "return to previous" logic
 
@@ -312,7 +312,9 @@ Content-Type: application/json
 
 ---
 
-## Fast Charging Plan Observations
+## Manual Backup / Fast-Charge Overlay (mode 4)
+
+*Revised 2026-12-15 per the maintainer's clarification (discussion #374); the earlier "fast charge = TOU mode_type 4 set via `set_ems_mode`" model is retracted — the REST half of it was wrong.*
 
 ### App UI Behavior
 
@@ -321,26 +323,16 @@ When enabled under a main mode (e.g., Standard), the app displays:
 - Editable start and end times
 - Remaining charging time indicator
 
-### Duration Analysis
+### Model (maintainer + evidence)
 
-From captured telemetry timestamps:
-- `backup_start_timestamp?` and `backup_end_timestamp?` in MQTT param_info show ~1-hour duration matching the app's displayed end time
-- These timestamps appear to be specific to the fast charging plan window, not generic backup state
+Mode 4 is the **manual-backup overlay (Max AC charge)** — a read-only override state, not a settable main mode:
 
-### API Visibility
-
-- **Fast charge = TOU `mode_type: 4`** — set through the same `set_ems_mode` endpoint and the same seasonal `use_time` structure as Regular TOU (mode 5); only the mode value differs. Toggling fast charge in the app flips device `usage_mode?` 5 → 4.
-- **The time window rides on MQTT, not REST**: msgtype `005e` with `a2=04` writes `backup_start_timestamp?` / `backup_end_timestamp?` (correlated end-to-end). The frame body is ECDH-encrypted, so the exact start/end values aren't readable from the frame, but the resulting window is observable in telemetry.
+- **Activation:** the start/end window is pushed over MQTT as msgtype `005e` (`a2=04`) — app-direct, body ECDH-encrypted; the resulting window is observable as `backup_start_timestamp?` / `backup_end_timestamp?` (~1-hour duration matching the app's "end:" display). Storm-guard enable has its REST side (`site_device_disaster`); the manual-backup run is likewise driven by the disaster queries, with a default now→+window when no plan window exists.
+- **Display:** while active, the EMS/scene shows `mode_type: 4` and the device shows `usage_mode? 4`; the configured main mode and its plan stay stored underneath (`schedule_mode.last_select_mode` is the likely return-mode holder) so the device returns to it when the window ends.
+- **`set_ems_mode` cannot set it:** every mode-4 write in the 438-test matrix returned code 0 and applied nothing (mode unchanged, both stores untouched, all 10 payload variants) — a **silent** no-op, so a setter that trusts code 0 will "succeed" at an impossible toggle. The library whitelist `[3, 5, 12]` correctly excludes mode 4.
 - **No expiry/duration field** in the `get_ems_mode` response — the window lives in the MQTT `005e` frame, not the REST payload.
 
-### Current Understanding
-
-Fast charging plan is implemented as:
-1. TOU `mode_type: 4` set via `set_ems_mode` (same seasonal schedule as mode 5)
-2. A start/end window pushed over MQTT as msgtype `005e` (`a2=04`), which sets `backup_start_timestamp?` / `backup_end_timestamp?`
-3. Device enforces the window internally from those timestamps
-
-**Status:** The mode toggle (mode 4) is settable via REST today. The time window requires an MQTT publish (`005e a2=04`) — the library has no publish capability, so the window is the remaining gap, not the mode.
+**Status:** not library-controllable end-to-end — the window needs an MQTT publish (the library has no publish capability) and the enable path is the disaster queries. HA's manual-backup option must route to the disaster queries, not to `set_ems_mode`. Open question for the maintainer: does auto storm guard surface as 4 or a distinct mode number — if both overlays show 4, the read side needs `auto_disaster_status` to tell them apart.
 
 ---
 
@@ -374,7 +366,7 @@ The server does NOT protect against destructive writes. **Definitive write matri
 - `custom_rate_plan_info` with `custom_data_list: null` → 400 `field "custom_data_list" mustn't be nil` (all modes); `custom_rate_plan_info: null` (JSON null) → accepted code 0, behaves like omitted (mode-3 write then clears the custom plan); `{is_smart_plug: 0}` without the `custom_data_list` key → 400 type mismatch; **`custom_data_list: []` is accepted** and clears the custom plan — the only way to write an "empty" custom plan.
 - **`mode_type: 4` is a complete no-op** in every payload combination (bare, `use_time` seasonal/`[]`/`null`/flat, with/without custom plan): read-back shows the current mode unchanged and both stores untouched.
 - **All other `mode_type` integers (−1, 1, 2, 6, 7, 8, 9, 11, 13, 99) are accepted (code 0) and are complete no-ops** — they change nothing, even with `use_time: []`. Only 0 and 10 are rejected (code 10000). Non-integer `mode_type` (string/float/bool) → 400 type errors; missing `mode_type` → 400 `field "mode_type" is not set`.
-- `sub_mode`: omitted entirely → accepted, preserves everything; `{}` (empty dict) → 400; `battery_reserve` as string → 400 type mismatch; **`-10` and `150` accepted (code 0, no range validation)** with stores intact; unknown keys rejected (`field "sub_mode..."`) unless `battery_reserve` is also present (extra keys accepted). **`battery_reserve` values did not persist via this path in any mode (read-back stayed at baseline)** — treat `sub_mode.battery_reserve` as unverified for nonzero values.
+- `sub_mode`: **optional on every mode and every toggle direction** — omitting it entirely is accepted (code 0) and the mode change/plan write applies normally; verified for modes 3/5/12 including the directions 3→5, 3→12, 5→3, 12→3, 12→5 with both plan stores byte-identical after each toggle (2026-12-15). `{}` (empty dict) → 400; `battery_reserve` as string → 400 type mismatch; **`-10` and `150` accepted (code 0, no range validation)** with stores intact; unknown keys rejected (`field "sub_mode..."`) unless `battery_reserve` is also present (extra keys accepted). **`battery_reserve` is a no-op on the AS510: writing 50 did not persist (EMS read-back stayed at baseline) and left the device telemetry `backup_soc` unchanged (40 before/after, verified live 2026-12-15).** The device's Backup Reserve setting is held on the MQTT path (`0103 backup_soc`/`backup_soc_switch`, app-direct confirmed via dual capture), not in the EMS object — so the EMS setter needs no `sub_mode` on this device class; whether `battery_reserve` persists on site-bound/newer systems is untested from a 0-site account.
 - `scenario_type`: 0 and 2 → rejected with body code 10000 (HTTP 200, same pattern as `mode_type` 0/10); string `"1"` → 400 type mismatch; missing → 400. `identifier_id` missing → 400; **a wrong `identifier_id` is accepted (code 0) silently** (no effect on this device — the endpoint does not verify ownership of the SN).
 
 **Transient anomaly worth knowing:** during one rapid-fire run (~60 writes in 40 s, immediately after two code-10000 rejections), the server returned code 0 for every write but applied none for ~40 s; a single write minutes later applied normally. Did not recur across 438 subsequent tests. HA integrations should always verify a write by read-back rather than trusting the code-0 response.
@@ -439,7 +431,7 @@ Cloud-side `mode_type` and device-side `usage_mode?` do NOT map 1:1:
 - Cloud `mode_type: 5` (Regular TOU) ↔ Device `usage_mode?: 5`
 - Cloud `mode_type: 12` (Standard) ↔ Device `usage_mode?: 5` (unchanged)
 - Cloud `mode_type: 3` (Custom) ↔ Device `usage_mode?: 5` (unchanged)
-- Fast charging activation ↔ Device `usage_mode?: 4`
+- Manual-backup / fast-charge overlay active ↔ Device `usage_mode?: 4` (overlay state, not a settable mode — see Manual Backup / Fast-Charge Overlay)
 
 The device appears to only distinguish TOU-related modes at the firmware level. Custom and Standard are cloud-side interpretations that don't change the device's internal mode representation.
 
@@ -540,7 +532,7 @@ def _validate_custom_data(data_list: list):
 | Battery reserve | MQTT-only | No REST equivalent discovered |
 | Silent mode schedule | MQTT-only | No REST equivalent discovered |
 | AC output timer | MQTT-only | No REST equivalent discovered |
-| Fast-charge window (mode 4) | Settable only via MQTT `005e a2=04` | Mode 4 itself is REST-accepted; the start/end window needs an MQTT publish |
+| Manual-backup / fast-charge overlay (mode 4) | Activation needs MQTT `005e a2=04` window + disaster queries | Mode 4 is **not settable via REST at all** (`set_ems_mode` mode-4 writes are silent no-ops); the window needs an MQTT publish the library cannot do |
 
 ---
 

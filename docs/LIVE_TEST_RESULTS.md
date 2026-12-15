@@ -163,6 +163,21 @@ device. The "Evidence" line in each record is the actual observed telemetry read
 - Read `get_device_disaster_status(id_type=1)`.
 - **Evidence: `auto_disaster_status = 2` (inactive), `manual_disaster_status = 2`.**
 
+### 23. EMS mode toggles without `sub_mode` — PASS *(2026-12-15)*
+- Raw `set_ems_mode` payloads omitting `sub_mode` entirely, exercising every toggle
+  direction: 3→5 (with `use_time`), 3→12 (bare), 5→3 (with `custom_rate_plan_info`),
+  12→3 (with custom plan), 12→5 (with `use_time`).
+- **Evidence: every write code 0; mode changed as requested; `use_time` and
+  `custom_rate_plan_info` both read back byte-identical after each toggle.**
+  `sub_mode` is optional on every mode and every direction.
+
+### 24. EMS `battery_reserve` is a no-op on the AS510 — PASS *(2026-12-15)*
+- Baseline: `get_ems_mode.sub_mode.battery_reserve = 0`, MQTT telemetry `backup_soc = 40`.
+- Write `mode_type: 3` + plans + `sub_mode.battery_reserve = 50` → code 0 →
+  **Evidence: EMS read-back `battery_reserve = 0` (not persisted) and telemetry
+  `backup_soc = 40` (untouched).** The device's Backup Reserve lives on the MQTT path
+  (`0103 backup_soc`/`backup_soc_switch`); the EMS field is inert on this device class.
+
 ## Findings
 
 1. **`realtime_trigger` is mandatory for read-back.** No periodic push; without it
@@ -184,6 +199,14 @@ device. The "Evidence" line in each record is the actual observed telemetry read
    telemetry tag `de`) previously had no convenience setter. Added `set_output_schedule()`
    taking `{"slots":[{active, weekdays, switch, time}]}` (≤5 slots); the existing
    `convert_pps_output_schedule` encodes it. Verified live (record 17).
+9. **`set_ems_mode` full write matrix (438 writes, 2026-12-14/15).** Only two destructive
+   families (mode 5 without `use_time`; mode 3 without `custom_rate_plan_info`); mode 12
+   safe bare in all combos; `sub_mode` optional everywhere; mode 4 and all other accepted
+   mode integers are silent no-ops. Full matrix + rules:
+   `API_DISCOVERY_FINDINGS.md § Destructive Combinations`.
+10. **Code 0 is not proof a write applied.** One rapid-fire run (~60 writes in 40 s after
+    two code-10000 rejections) saw every write accepted but none applied for ~40 s.
+    Always verify EMS writes by read-back.
 
 ## Not live-tested
 
@@ -191,6 +214,6 @@ device. The "Evidence" line in each record is the actual observed telemetry read
 
 ## Final device state (restored)
 
-`max_soc=80`, `backup_soc=40`, `power_cutoff=20`, `ac_input_limit=1170`, TOU mode 5
-(2 seasons), storm guard off, output schedule empty, display/timeout/units/countdown all
-at baseline.
+`max_soc=80`, `backup_soc=40`, `power_cutoff=20`, `ac_input_limit=1170`, EMS mode 3 with
+the original 2-season `use_time` + populated custom plan, storm guard off, output schedule
+empty, display/timeout/units/countdown all at baseline.
