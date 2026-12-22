@@ -53,6 +53,8 @@ Two method notes:
 - Intraday (`rangeType="day"`) buckets carry 20-min *average-power* samples (W), not energy — the per-bucket identity `import = ac_charging + dc_charging + pv_input` holds exactly, and daily rows equal Σ(buckets)/3 (verified: Dec 15 → 2.903 ≈ 2.9; Dec 22 → 1.727 ≈ 1.72). Worth documenting, since the field names say `_energy`.
 - Earlier device snapshots (Dec 10–13) are deliberately excluded: cloud dailies for Dec 1–14 do not line up with the device-counter progression, and the counter's origin (whether it started at zero at enrollment) is unknown, so any gap there cannot be attributed reliably.
 
+The 20-minute block endpoint is what the app's daily chart plots (discharging Total/AC/USB, charging Total/AC/pV), and the daily rows are derived from the same blocks (Σ/3) — so the cloud's AC/DC breakdown exists at 20-minute and daily granularity, structurally mirroring the device's 300 s `[TOTAL][AC][DC]` window records, but is never accumulated into a lifetime split. A missed block sample reads low and propagates into the daily sum, which matches the device-counts-slightly-more direction observed above.
+
 The ±1–4.5% agreement over the bounded window is consistent with the cloud counting independently from sampled aggregated-value deltas rather than accumulating window energies — the device counted 2.34 kWh more input than the cloud sampled over the same span. The device cumulatives remain the authoritative totals; the cloud exposes no lifetime AC/DC split to compare against.
 
 ### 6. Bug: `device_energy_daily` month-boundary crash
